@@ -30,25 +30,28 @@ type Server struct {
 	peerClients      map[int]api.RaftClient
 	peerClientsConns map[int]*grpc.ClientConn
 
+	commitCh chan<- CommitEntry
+
 	ready <-chan struct{}
 	quit  chan struct{}
 	wg    sync.WaitGroup
 }
 
-func NewServer(serverId int, peerIds []int, ready <-chan struct{}) *Server {
+func NewServer(serverId int, peerIds []int, ready <-chan struct{}, commitCh chan<- CommitEntry) *Server {
 	s := new(Server)
 	s.serverID = serverId
 	s.peerIDs = peerIds
 	s.peerClientsConns = make(map[int]*grpc.ClientConn)
 	s.peerClients = make(map[int]api.RaftClient)
 	s.ready = ready
+	s.commitCh = commitCh
 	s.quit = make(chan struct{})
 	return s
 }
 
 func (s *Server) Serve() {
 	s.mu.Lock()
-	s.cm = NewConsensusModule(s.serverID, s.peerIDs, s, s.ready)
+	s.cm = NewConsensusModule(s.serverID, s.peerIDs, s, s.ready, s.commitCh)
 
 	//Idea: Consider adding tracability
 	s.rpcServer = grpc.NewServer()
