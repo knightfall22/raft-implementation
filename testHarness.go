@@ -2,7 +2,9 @@ package raft
 
 import (
 	"bytes"
+	"fmt"
 	"log"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +17,8 @@ func init() {
 type Harness struct {
 	// cluster is a list of all the raft servers participating in a cluster.
 	cluster []*Server
+
+	storage []Storage
 
 	// connected has a bool per server in cluster, specifying whether this server
 	// is currently connected to peers (if false, it's partitioned and no messages
@@ -30,25 +34,35 @@ type Harness struct {
 	// channel.
 	commits [][]CommitEntry
 
+	// alive has a bool per server in cluster, specifying whether this server is
+	// currently alive (false means it has crashed and wasn't restarted yet).
+	// connected implies alive.
+	alive []bool
+
 	mu sync.Mutex
 
+	tmpDirs []string
+
 	n int
-	t *testing.T
+	t testing.TB
 }
 
 // NewHarness creates a new test Harness, initialized with n servers connected
 // to each other.
 // NewHarness creates a new test Harness, initialized with n servers connected
 // to each other.
-func NewHarness(t *testing.T, n int) *Harness {
+func NewHarness(t testing.TB, n int) *Harness {
 	ns := make([]*Server, n)
 	connected := make([]bool, n)
 	commitChans := make([]chan CommitEntry, n)
 	commits := make([][]CommitEntry, n)
+	alive := make([]bool, n)
 	ready := make(chan struct{})
+	storage := make([]Storage, n)
+	tmpDirs := make([]string, n)
 
 	// Create all Servers in this cluster, assign ids and peer ids.
-	for i := 0; i < n; i++ {
+	for i := range n {
 		peerIds := make([]int, 0)
 		for p := 0; p < n; p++ {
 			if p != i {
@@ -56,9 +70,21 @@ func NewHarness(t *testing.T, n int) *Harness {
 			}
 		}
 
+		var err error
+		tmpDirs[i], err = os.MkdirTemp("", "bolt-db-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fileName := fmt.Sprintf("%s/storage.db", tmpDirs[i])
+		storage[i], err = NewBoltStorage(tmpDirs[i], fileName)
+		if err != nil {
+			t.Fatal(err)
+		}
 		commitChans[i] = make(chan CommitEntry)
-		ns[i] = NewServer(i, peerIds, ready, commitChans[i])
+		ns[i] = NewServer(i, peerIds, ready, commitChans[i], storage[i])
 		ns[i].Serve()
+		alive[i] = true
 	}
 
 	// Connect all peers to each other.
@@ -77,12 +103,15 @@ func NewHarness(t *testing.T, n int) *Harness {
 		commitChans: commitChans,
 		commits:     commits,
 		connected:   connected,
+		storage:     storage,
+		alive:       alive,
 		n:           n,
 		t:           t,
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		go h.collectCommits(i)
 	}
+
 	return h
 }
 
@@ -95,11 +124,18 @@ func (h *Harness) Shutdown() {
 	}
 
 	for i := range h.n {
-		h.cluster[i].Shutdown()
+		if h.alive[i] {
+			h.alive[i] = false
+			h.cluster[i].Shutdown()
+		}
 	}
 
 	for i := 0; i < h.n; i++ {
 		close(h.commitChans[i])
+	}
+
+	for i := range h.tmpDirs {
+		os.RemoveAll(h.tmpDirs[i])
 	}
 }
 
@@ -115,6 +151,23 @@ func (h *Harness) DisconnectPeer(peerID int) {
 	}
 
 	h.connected[peerID] = false
+}
+
+// CrashPeer "crashes" a server by disconnecting it from all peers and then
+// asking it to shut down. We're not going to use the same server instance
+// again, but its storage is retained.
+func (h *Harness) CrashPeer(id int) {
+	tlog("Crash %d", id)
+	h.DisconnectPeer(id)
+	h.alive[id] = false
+	h.cluster[id].Shutdown()
+
+	// Clear out the commits slice for the crashed server; Raft assumes the client
+	// has no persistent state. Once this server comes back online it will replay
+	// the whole log to us.
+	h.mu.Lock()
+	h.commits[id] = h.commits[id][:0]
+	h.mu.Unlock()
 }
 
 // CheckSingleLeader checks that only a single server thinks it's the leader.
@@ -138,6 +191,7 @@ func (h *Harness) CheckSingleLeader() (int, int) {
 					leaderID = i
 					leaderTerm = term
 				} else {
+
 					h.t.Fatalf("both %d and %d think they're leaders", leaderID, i)
 				}
 			}
@@ -166,12 +220,36 @@ func (h *Harness) CheckNoLeader() {
 	}
 }
 
+// RestartPeer "restarts" a server by creating a new Server instance and giving
+// it the appropriate storage, reconnecting it to peers.
+func (h *Harness) RestartPeer(id int) {
+	if h.alive[id] {
+		log.Fatalf("id=%d is alive in RestartPeer", id)
+	}
+	tlog("Restart %d", id)
+
+	peerIds := make([]int, 0)
+	for p := 0; p < h.n; p++ {
+		if p != id {
+			peerIds = append(peerIds, p)
+		}
+	}
+
+	ready := make(chan struct{})
+	h.cluster[id] = NewServer(id, peerIds, ready, h.commitChans[id], h.storage[id])
+	h.cluster[id].Serve()
+	h.ReconnectPeer(id)
+	close(ready)
+	h.alive[id] = true
+	sleepMs(20)
+}
+
 // ReconnectPeer connects a server to all other servers in the cluster.
 func (h *Harness) ReconnectPeer(id int) {
 	tlog("Reconnect %d", id)
 
 	for j := range h.n {
-		if j != id {
+		if j != id && h.alive[j] {
 			err := h.cluster[id].ConnectToPeer(j, h.cluster[j].GetListenerAddr())
 			if err != nil {
 				h.t.Fatal(err)
@@ -211,7 +289,8 @@ func (h *Harness) CheckNotCommitted(cmd []byte) {
 // to Raft should be unique positive ints.
 // Returns the number of servers that have this command committed, and its
 // log index.
-func (h *Harness) CheckCommitted(cmd []byte) (nc int, index int) {
+
+func (h *Harness) CheckCommitted(cmd []byte, silentId int) (nc int, index int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -219,11 +298,13 @@ func (h *Harness) CheckCommitted(cmd []byte) (nc int, index int) {
 	commitsLen := -1
 	for i := 0; i < h.n; i++ {
 		if h.connected[i] {
-			log.Printf("HELLLO: %+v\n", h.connected)
+			if silentId == i {
+				continue
+			}
 			if commitsLen >= 0 {
 				// If this was set already, expect the new length to be the same.
 				if len(h.commits[i]) != commitsLen {
-					h.t.Fatalf("commits[%d] = %d, commitsLen = %d", i, h.commits[i], commitsLen)
+					h.t.Fatalf("len(commits[%d]) = %d, commitsLen = %d", i, len(h.commits[i]), commitsLen)
 				}
 			} else {
 				commitsLen = len(h.commits[i])
@@ -233,15 +314,17 @@ func (h *Harness) CheckCommitted(cmd []byte) (nc int, index int) {
 
 	// Check consistency of commits from the start and to the command we're asked
 	// about. This loop will return once a command=cmd is found.
-	log.Printf("LOOK AT ME!!, cmdAtC=%d\n", commitsLen)
 	for c := 0; c < commitsLen; c++ {
 		cmdAtC := []byte{}
 		for i := 0; i < h.n; i++ {
 			if h.connected[i] {
+				if silentId == i && len(h.commits[i]) <= c {
+					continue
+				}
 				cmdOfN := h.commits[i][c].Command.([]byte)
 				if len(cmdAtC) > 0 {
 					if !bytes.Equal(cmdOfN, cmdAtC) {
-						h.t.Errorf("got %d, want %d at h.commits[%v][%v]", cmdOfN, cmdAtC, i, c)
+						h.t.Errorf("got %v, want %v at h.commits[%v][%v]", cmdOfN, cmdAtC, i, c)
 					}
 				} else {
 					cmdAtC = cmdOfN
@@ -255,7 +338,13 @@ func (h *Harness) CheckCommitted(cmd []byte) (nc int, index int) {
 			nc := 0
 			for i := 0; i < h.n; i++ {
 				if h.connected[i] {
+					if silentId == i && len(h.commits[i]) <= c {
+						continue
+					}
 					if index >= 0 && h.commits[i][c].Index != index {
+						if silentId == i {
+							continue
+						}
 						h.t.Errorf("got Index=%d, want %d at h.commits[%d][%d]", h.commits[i][c].Index, index, i, c)
 					} else {
 						index = h.commits[i][c].Index
@@ -269,21 +358,21 @@ func (h *Harness) CheckCommitted(cmd []byte) (nc int, index int) {
 
 	// If there's no early return, we haven't found the command we were looking
 	// for.
-	h.t.Errorf("cmd=%d not found in commits", cmd)
+	h.t.Errorf("cmd=%v not found in commits", cmd)
 	return -1, -1
 }
 
 // CheckCommittedN verifies that cmd was committed by exactly n connected
 // servers.
 func (h *Harness) CheckCommittedN(cmd []byte, n int) {
-	nc, _ := h.CheckCommitted(cmd)
+	nc, _ := h.CheckCommitted(cmd, -1)
 	if nc != n {
 		h.t.Errorf("CheckCommittedN got nc=%d, want %d", nc, n)
 	}
 }
 
 // SubmitToServer submits the command to serverId.
-func (h *Harness) SubmitToServer(serverId int, cmd []byte) bool {
+func (h *Harness) SubmitToServer(serverId int, cmd []byte) int {
 	return h.cluster[serverId].cm.Submit(cmd)
 }
 
